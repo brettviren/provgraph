@@ -36,7 +36,7 @@ import sqlite3
 import subprocess
 import uuid
 
-from .hashing import Hasher, annex_key, canonical, expand, sha256_json
+from .hashing import Hasher, annex_key, canonical, content_digest, expand, sha256_json
 
 ## Version tag written in every record.
 SCHEMA = "provg/1"
@@ -63,7 +63,7 @@ CREATE TABLE IF NOT EXISTS nodes (
 CREATE INDEX IF NOT EXISTS nodes_type ON nodes(type);
 CREATE INDEX IF NOT EXISTS nodes_fileset ON nodes(fileset);
 CREATE TABLE IF NOT EXISTS node_files (
-  node TEXT, path TEXT, sha256 TEXT, size INTEGER, external INTEGER);
+  node TEXT, path TEXT, sha256 TEXT, size INTEGER, external INTEGER, cdigest TEXT);
 CREATE INDEX IF NOT EXISTS nf_node ON node_files(node);
 CREATE INDEX IF NOT EXISTS nf_sha ON node_files(sha256);
 CREATE INDEX IF NOT EXISTS nf_path ON node_files(path);
@@ -192,8 +192,30 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(DDL)
+        cols = [r[1] for r in self.db.execute("PRAGMA table_info(node_files)")]
+        if "cdigest" not in cols:   # index from an older provgraph: rebuild
+            self._migrate()
         self.hasher = Hasher(_Cache(self.db))
         self._synced = False
+
+    def _migrate(self):
+        """!
+        @brief Rebuild an index made by an older provgraph, under an
+        exclusive lock so that concurrent processes do it once.
+        """
+        self.db.isolation_level = None
+        self.db.execute("BEGIN EXCLUSIVE")
+        cols = [r[1] for r in self.db.execute("PRAGMA table_info(node_files)")]
+        if "cdigest" not in cols:
+            for t in ("seen", "nodes", "node_files", "edges", "edge_io", "edge_tools",
+                      "notes", "types", "fts"):
+                self.db.execute(f"DROP TABLE IF EXISTS {t}")
+            for stmt in DDL.split(";"):
+                if stmt.strip():
+                    self.db.execute(stmt)
+        self.db.execute("COMMIT")
+        self.db.isolation_level = ""
+        self.sync()
 
     # ---------------------------------------------------------------- paths
 
@@ -317,9 +339,11 @@ class Store:
     def _index(self, rec, path):
         kind = rec["kind"]
         rid = rec["id"]
-        if self.db.execute("SELECT 1 FROM seen WHERE id=?", (rid,)).fetchone():
+        # Claiming the ID in `seen` is the first write of the transaction, so
+        # concurrent processes indexing the same record cannot both proceed.
+        cur = self.db.execute("INSERT OR IGNORE INTO seen VALUES (?,?,?)", (rid, kind, path))
+        if cur.rowcount == 0:
             return
-        self.db.execute("INSERT INTO seen VALUES (?,?,?)", (rid, kind, path))
         if kind == "node":
             attrs = rec.get("attrs") or {}
             self.db.execute(
@@ -329,8 +353,9 @@ class Store:
                  canonical(rec.get("value")) if rec.get("value") is not None else None,
                  len(rec["files"]), sum(f["size"] for f in rec["files"])))
             for f in rec["files"]:
-                self.db.execute("INSERT INTO node_files VALUES (?,?,?,?,?)",
-                                (rid, f["path"], f["sha256"], f["size"], int(f.get("external", False))))
+                self.db.execute("INSERT INTO node_files VALUES (?,?,?,?,?,?)",
+                                (rid, f["path"], f["sha256"], f["size"],
+                                 int(f.get("external", False)), f.get("cdigest")))
             self._fts(rid, "node", rec.get("title"), self._node_text(rec, rec.get("title"),
                                                                      rec.get("summary"), attrs))
         elif kind == "edge":
@@ -455,7 +480,7 @@ class Store:
         @brief Warn (or raise if strict_types) about an undefined type.
         @return warning string or None
         """
-        if name in ("adhoc", "select", "alias"):
+        if name in ("adhoc", "select", "alias", "collect"):
             return None
         if name in self.types(applies):
             return None
@@ -481,6 +506,9 @@ class Store:
                 except FileNotFoundError:
                     raise ProvError(f"cannot read {fn} (dropped annex content?)")
                 files[sp] = {"path": sp, "sha256": digest, "size": size, "external": ext}
+                cd = content_digest(fn)
+                if cd:
+                    files[sp]["cdigest"] = cd
         return [files[k] for k in sorted(files)]
 
     @staticmethod
@@ -548,6 +576,7 @@ class Store:
         self.db.commit()
         if link and files:
             self._link_containers(rec)
+            self._link_parts(rec)
         return rec, True, warn
 
     def _link_containers(self, rec):
@@ -568,6 +597,43 @@ class Store:
             etype = "alias" if row["fileset"] == rec["fileset"] else "select"
             self.add_edge(etype, "structural", inputs=[(None, m)], outputs=[(None, rec["id"])],
                           deterministic=True, by="provg")
+
+    def _link_parts(self, rec):
+        """!
+        @brief Add one structural "collect" edge from the existing nodes whose
+        files are all among this node's files (eg per-file outputs gathered
+        as one input of a later step).
+        """
+        mine = {(f["path"], f["sha256"]) for f in rec["files"]}
+        if len(mine) < 2:
+            return
+        parts = set()
+        for path, sha in mine:
+            for (nid,) in self.db.execute(
+                    "SELECT node FROM node_files WHERE path=? AND sha256=?", (path, sha)):
+                if nid == rec["id"] or nid in parts:
+                    continue
+                theirs = {(r[0], r[1]) for r in self.db.execute(
+                    "SELECT path, sha256 FROM node_files WHERE node=?", (nid,))}
+                if theirs < mine:
+                    parts.add(nid)
+        if parts:
+            self.add_edge("collect", "structural", inputs=[(None, n) for n in sorted(parts)],
+                          outputs=[(None, rec["id"])], deterministic=True, by="provg")
+
+    def relink(self):
+        """!
+        @brief Add missing structural edges for all nodes (after upgrades).
+        @return number of nodes examined
+        """
+        self.ensure_synced()
+        ids = [r[0] for r in self.db.execute("SELECT id FROM nodes")]
+        for nid in ids:
+            rec = self.record(nid)
+            if rec["files"]:
+                self._link_containers(rec)
+                self._link_parts(rec)
+        return len(ids)
 
     def find_node(self, paths, ntype=None):
         """!
@@ -623,7 +689,8 @@ class Store:
         d["attrs"] = json.loads(d["attrs"] or "{}")
         d["value"] = json.loads(d["value"]) if d["value"] else None
         d["files"] = [dict(r) for r in self.db.execute(
-            "SELECT path, sha256, size, external FROM node_files WHERE node=? ORDER BY path", (nid,))]
+            "SELECT path, sha256, size, external, cdigest FROM node_files WHERE node=? ORDER BY path",
+            (nid,))]
         return d
 
     def edge(self, eid):
@@ -902,6 +969,21 @@ class Store:
         def outs(eid):
             return tuple(sorted(n for _, n in self.edge_io(eid, "out")))
 
+        def content(nodes):
+            out = set()
+            for nid in nodes:
+                for f in self.node(nid)["files"]:
+                    out.add((f["path"], f.get("cdigest") or f["sha256"]))
+            return frozenset(out)
+
+        def verdict(eids, same, differ):
+            vs = {outs(e) for e in eids}
+            if len(vs) == 1:
+                return same
+            if len({content(v) for v in vs}) == 1:
+                return same + " (by content; containers differ)"
+            return differ
+
         def ins(eid):
             return tuple(sorted(n for _, n in self.edge_io(eid, "in")))
 
@@ -911,10 +993,9 @@ class Store:
             by_recipe.setdefault(r["recipe"], []).append(r["id"])
         for rcp, ids in by_recipe.items():
             if len(ids) > 1:
-                variants = {outs(e) for e in ids}
                 out.append({"what": "rerun", "recipe": rcp, "edges": ids,
-                            "verdict": "identical outputs" if len(variants) == 1
-                            else "nondeterministic outputs"})
+                            "verdict": verdict(ids, "identical outputs",
+                                               "nondeterministic outputs")})
         by_call = {}
         for r in rows:
             by_call.setdefault((r["type"], r["command"], ins(r["id"])), {}).setdefault(
@@ -922,10 +1003,8 @@ class Store:
         for key, recipes in by_call.items():
             if len(recipes) < 2:
                 continue
-            reps = {rcp: ids[0] for rcp, ids in recipes.items()}
-            variants = {outs(e) for e in reps.values()}
+            reps = [ids[0] for ids in recipes.values()]
             out.append({"what": "tool change", "type": key[0], "command": key[1],
-                        "edges": list(reps.values()),
-                        "verdict": "same outputs (cosmetic)" if len(variants) == 1
-                        else "outputs changed"})
+                        "edges": reps,
+                        "verdict": verdict(reps, "same outputs (cosmetic)", "outputs changed")})
         return out

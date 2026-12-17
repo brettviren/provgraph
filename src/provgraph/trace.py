@@ -86,6 +86,7 @@ def edge_label(e):
         cmd = " ".join([os.path.basename(c["argv"][0])] + list(c["argv"][1:]))
     else:
         cmd = command_text(e)
+    cmd = " ".join(cmd.split())
     if len(cmd) > 160:
         cmd = cmd[:157] + "..."
     return f'{e["id"]} [{e["type"]}/{e["ekind"]}] {who} {when}: {cmd}'
@@ -177,9 +178,13 @@ def render_md(g, heading="Provenance"):
     @brief Markdown provenance appendix: steps in order with commands,
     tools (short hashes), inputs and outputs, then the source nodes.
     """
-    lines = [f"## {heading} of `{g['root']}`", ""]
-    n0 = g["nodes"][g["root"]]
-    lines.append(f"Target: {node_label(n0)}")
+    roots = g.get("roots") or [g["root"]]
+    if len(roots) == 1:
+        lines = [f"## {heading} of `{roots[0]}`", ""]
+    else:
+        lines = [f"## {heading}", ""]
+    for r in roots:
+        lines.append(f"Target: {node_label(g['nodes'][r])}")
     lines.append("")
     step = 0
     for eid in topo_edges(g):
@@ -189,7 +194,7 @@ def render_md(g, heading="Provenance"):
         step += 1
         lines.append(f"{step}. **{e['type']}** (`{eid}`, {e['ekind']}, "
                      f"{e.get('agent') or e.get('by')}, {(e.get('started') or '')[:10]})")
-        cmd = command_text(e)
+        cmd = " ".join(command_text(e).split())
         if e["ekind"] == "command":
             lines.append(f"   - command: `{cmd}`")
         elif cmd:
@@ -228,12 +233,35 @@ def chain_summary(g):
     """!
     @brief Compact provenance: the steps (types) from sources to the target.
     """
-    names = []
-    for eid in topo_edges(g):
+    # depth of each edge = longest path from a source, so that fan-in of
+    # many same-type steps collapses to one "type ×N" stage
+    order = topo_edges(g)
+    produced = {}
+    for eid in order:
+        for io in g["edges"][eid]["outputs"]:
+            produced.setdefault(io["node"], []).append(eid)
+    depth = {}
+    for eid in order:
         e = g["edges"][eid]
-        if e["ekind"] != "structural":
-            names.append(f"{e['type']} ({eid})")
-    return " → ".join(names) if names else "source node (no recorded producer)"
+        d = 0
+        for io in e["inputs"]:
+            for pe in produced.get(io["node"], []):
+                if pe in depth:
+                    d = max(d, depth[pe] + (0 if g["edges"][pe]["ekind"] == "structural" else 1))
+        depth[eid] = d
+    stages = {}
+    for eid in order:
+        e = g["edges"][eid]
+        if e["ekind"] == "structural":
+            continue
+        key = (depth[eid], e["type"])
+        stages.setdefault(key, []).append(eid)
+    if not stages:
+        return "source node (no recorded producer)"
+    parts = []
+    for (d, t), eids in sorted(stages.items()):
+        parts.append(f"{t} ({eids[0]})" if len(eids) == 1 else f"{t} ×{len(eids)}")
+    return " → ".join(parts)
 
 
 def report(store, nids, relto=None, with_appendix=True):
@@ -246,10 +274,12 @@ def report(store, nids, relto=None, with_appendix=True):
     """
     relto = relto or os.getcwd()
     lines = []
-    appendix = []
+    union = {"root": nids[0], "roots": list(nids), "down": False, "nodes": {}, "edges": {}}
     for nid in nids:
         n = store.node(nid)
         g = trace(store, nid)
+        union["nodes"].update(g["nodes"])
+        union["edges"].update(g["edges"])
         lines.append(f"## {n.get('title') or n['id']}")
         lines.append("")
         for f in n["files"]:
@@ -262,12 +292,10 @@ def report(store, nids, relto=None, with_appendix=True):
             lines.append("")
         lines.append(f"*Provenance:* `{nid}`: {chain_summary(g)}")
         lines.append("")
-        if with_appendix:
-            appendix.append(render_md(g))
-    if appendix:
+    if with_appendix:
         lines.append("---")
         lines.append("")
-        lines += appendix
+        lines.append(render_md(union))
     return "\n".join(lines)
 
 

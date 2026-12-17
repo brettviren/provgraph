@@ -75,6 +75,34 @@ def sha256_file(path, bufsize=1 << 20):
     return h.hexdigest()
 
 
+def content_digest(path):
+    """!
+    @brief Container-independent digest of a file's content, or None.
+
+    For .npz/.zip archives: SHA-256 over the sorted (member name, member
+    bytes), ignoring zip timestamps and compression, so that rewriting the
+    same arrays gives the same digest.  Other files: None (their sha256 is
+    already content-only).
+    """
+    import zipfile
+    if os.path.splitext(path)[1].lower() not in (".npz", ".zip") or not os.path.exists(path):
+        return None
+    try:
+        h = hashlib.sha256()
+        with zipfile.ZipFile(path) as zf:
+            for name in sorted(zf.namelist()):
+                h.update(name.encode() + b"\0")
+                with zf.open(name) as fp:
+                    while True:
+                        chunk = fp.read(1 << 20)
+                        if not chunk:
+                            break
+                        h.update(chunk)
+        return h.hexdigest()
+    except (zipfile.BadZipFile, OSError):
+        return None
+
+
 def expand(path):
     """!
     @brief Expand a path into a sorted list of file paths.

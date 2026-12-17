@@ -492,6 +492,14 @@ def reindex(ctx, full):
 
 
 @main.command()
+@click.pass_context
+def relink(ctx):
+    """Add missing structural edges (select/alias/collect) for all nodes."""
+    s = open_store(ctx)
+    click.echo(f"examined {s.relink()} node(s)")
+
+
+@main.command()
 @click.argument("query")
 @click.pass_context
 def sql(ctx, query):

@@ -205,3 +205,49 @@ def test_cli_roundtrip(store):
     assert "e-" in r.output
     r = cli.invoke(main, ["stats"])
     assert "copy" in r.output
+
+
+def test_npz_container_only_difference(store):
+    """Rewriting identical arrays (new zip timestamps) is reported as equal content."""
+    import time
+    import zipfile
+    script("mk.py", "import zipfile,time\n"
+           "z=zipfile.ZipFile(sys.argv[1],'w')\n"
+           "z.writestr(zipfile.ZipInfo('a.npy', time.localtime()[:6]), b'same bytes')\n"
+           "z.close()\n")
+    argv = [sys.executable, "mk.py", "o.npz"]
+    _, e1 = runner.run(store, argv=argv, etype="mk", outputs=[("o", ["o.npz"])], quiet=True)
+    time.sleep(2.1)
+    _, e2 = runner.run(store, argv=argv, etype="mk", outputs=[("o", ["o.npz"])], quiet=True)
+    assert e1["outputs"] != e2["outputs"]
+    rep = store.repro()
+    assert any("by content" in r["verdict"] for r in rep), rep
+
+
+def test_concurrent_runs(store, tmp_path):
+    """Parallel provg processes (as Snakemake -j N) must not collide in the index."""
+    write("in.txt", "x")
+    procs = []
+    for i in range(8):
+        procs.append(subprocess.Popen(
+            [sys.executable, "-m", "provgraph.cli", "run", "-t", "cp", "-i", "a=in.txt",
+             "-o", f"b=out{i}.txt", "--", "cp", "in.txt", f"out{i}.txt"],
+            stderr=subprocess.PIPE, text=True))
+    errs = [p.communicate()[1] for p in procs]
+    assert all(p.returncode == 0 for p in procs), errs
+    store.sync()
+    assert len(store.list_edges()) == 8
+
+
+def test_collect_link(store):
+    """A node gathering per-file outputs traces back to their producers."""
+    for i in range(3):
+        write(f"in{i}.txt", str(i))
+        runner.run(store, argv=["cp", f"in{i}.txt", f"c{i}.txt"], etype="cp",
+                   inputs=[("a", [f"in{i}.txt"])], outputs=[("b", [f"c{i}.txt"])], quiet=True)
+    _, e = runner.run(store, shell="cat c0.txt c1.txt c2.txt > all.txt", etype="cat",
+                      inputs=[("parts", ["c0.txt", "c1.txt", "c2.txt"])],
+                      outputs=[("all", ["all.txt"])], quiet=True)
+    g = trace.trace(store, e["outputs"][0]["node"])
+    types = [x["type"] for x in g["edges"].values()]
+    assert "collect" in types and types.count("cp") == 3
